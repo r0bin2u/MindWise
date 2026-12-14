@@ -82,124 +82,86 @@ calls.
 ## Architecture
 
 ```
-                ┌── Lora fine-tune ──────────────────────────────
-                │
-                │   Qwen2.5-7B + open Chinese PSY dataset.
-                │   4 emotion labels (Chinese ↔ English):
-                │
-                │       正常    Normal        焦虑   Anxiety
-                │       低落    Low mood      高风险 High risk
-                │
-                │   The fine-tuned model is reused in the steps below.
-                │
-                └────────────────────────────────────────────────
+                ┌─ LoRA fine-tune ─────────────────────────────────────────────┐
+                │  Qwen2.5-7B + open Chinese PSY dataset.                      │
+                │  4 emotion labels: Normal · Anxiety · Low mood · High risk   │
+                │  The fine-tuned model is reused in the steps below.          │
+                └──────────────────────────────────────────────────────────────┘
 
-
-  User input  (text / audio / video frames)
-         │
-         ▼
-
-┌── ① Multimodal emotion sensing ────────────────────────────────
-│
-│   text    →  fine-tuned Qwen2.5-7B               →  emotion label
-│   audio   →  faster-whisper → text → Qwen        →  emotion label
-│   vision  →  MediaPipe 468-pt FaceMesh           →  score + label
-│
-└────────────────────────────────────────────────────────────────
-         │
-         ▼
-
-┌── ② Multimodal fusion engine (deterministic Python) ───────────
-│
-│   SCORE_MAP    正常 = 0      焦虑 = 2      低落 = 3      高风险 = 4
-│                Normal = 0    Anxiety = 2   Low = 3       High-risk = 4
-│
-│   fused_score  =  0.5 · vision  +  0.4 · audio  +  0.1 · text
-│
-│   risk_band       <  1.0       →   正常    (Normal)
-│                  1.0 – 2.0     →   需关注  (Needs attention)
-│                   ≥  2.0       →   高风险  (High risk)
-│
-│   Emits (emotion_label, fused_score, risk_band):
-│   the user's OBJECTIVE multimodal state.
-│
-└────────────────────────────────────────────────────────────────
-         │
-         ▼
-
-┌── ③ Layer-1 intent classifier ─────────────────────────────────
-│       (regex fast-path + fine-tuned Qwen)
-│
-│   Classifies the user MESSAGE into one of:
-│
-│       CHAT   ·   CONSULT   ·   RISK
-│
-│   ─ what the user MEANT TO DO, not their objective state.
-│
-└────────────────────────────────────────────────────────────────
-
-         │              │                                    │
-         ▼              ▼                                    ▼
-
-        CHAT         CONSULT                              RISK
-      chitchat,    mental-health Q                     explicit extreme:
-      small talk   ("stressed at school")              suicide / self-harm
-
-         │              │                                    │
-         │              ▼                                    │
-         │                                                   │
-         │   ┌── ④ Agentic RAG (LangGraph FSM) ────          │   fast-path:
-         │   │                                               │   bypass RAG,
-         │   │   Fine-tuned Qwen decides:                    │   stream crisis
-         │   │     need KB lookup?                           │   comfort,
-         │   │       no   →  answer directly                 │   fire email
-         │   │       yes  →  Chroma retrieval +              │   alert from a
-         │   │               multi-step ReAct                │   background
-         │   │                                               │   task.
-         │   └──                                             │
-         │              │                                    │
-         │              ▼                                    │
-         │                                                   │
-         │   ┌── ⑤ Side-effect routing (MCP server) ─────────
-         │   │
-         │   │   Dispatch matrix keyed on (intent × risk_band):
-         │   │
-         │   │     CHAT    + 正常 / 需关注          →  no-op
-         │   │              (Normal / Needs attention)
-         │   │     CHAT    + 高风险 (High risk)     →  Excel + email     ← silent crisis
-         │   │     CONSULT + 正常 / 需关注          →  Excel
-         │   │              (Normal / Needs attention)
-         │   │     CONSULT + 高风险 (High risk)     →  Excel + email     ← Consult re-tier
-         │   │     RISK    + (any risk_band)        →  Excel + email     ← intent fast-path
-         │   │
-         │   └──
-         │              │                                    │
-         ▼              ▼                                    ▼
-
-      (no side       MCP writes Excel audit                MCP writes Excel
-       effects)      and / or fires counselor              + fires counselor
-                     email alert.                          email alert.
-
-         │              │                                    │
-         └──────────────┴───────────────┬────────────────────┘
-                                        │
-                                        ▼
-
-┌── ⑥ SSE streamed reply ────────────────────────────────────────
-│       (fine-tuned Qwen, low-hallucination)
-│
-│   CHAT:    friendly chitchat
-│   CONSULT: supportive + KB-grounded answer if retrieval happened
-│   RISK:    crisis comfort + campus hotline reminder
-│
-└────────────────────────────────────────────────────────────────
+User input  (text / audio / video frames)
+      │
+      ▼
+┌─ 1. Multimodal emotion sensing ──────────────────────────────────────────────┐
+│  text    →  fine-tuned Qwen2.5-7B             →  emotion label               │
+│  audio   →  faster-whisper → text → Qwen      →  emotion label               │
+│  vision  →  MediaPipe 468-pt FaceMesh         →  score + label               │
+└─────┬────────────────────────────────────────────────────────────────────────┘
+      │
+      ▼
+┌─ 2. Multimodal fusion engine (deterministic Python) ─────────────────────────┐
+│  SCORE_MAP     Normal = 0   Anxiety = 2   Low mood = 3   High risk = 4       │
+│                                                                              │
+│  fused_score   =  0.5 · vision  +  0.4 · audio  +  0.1 · text                │
+│                                                                              │
+│  risk_band     < 1.0       →  Normal                                         │
+│                1.0 – 2.0   →  Needs attention                                │
+│                ≥ 2.0       →  High risk                                      │
+│                                                                              │
+│  Emits (emotion_label, fused_score, risk_band):                              │
+│  the user's OBJECTIVE multimodal state.                                      │
+└─────┬────────────────────────────────────────────────────────────────────────┘
+      │
+      ▼
+┌─ 3. Layer-1 intent classifier ───────────────────────────────────────────────┐
+│  (regex fast-path + fine-tuned Qwen)                                         │
+│                                                                              │
+│  Classifies the user MESSAGE into one of  CHAT · CONSULT · RISK:             │
+│  what the user MEANT TO DO, not their objective state.                       │
+└─────┬───────────────────────┬───────────────────────────┬────────────────────┘
+      │ CHAT                  │ CONSULT                   │ RISK
+      │ chitchat,             │ mental-health Q           │ explicit extreme:
+      │ small talk            │ ("stressed at school")    │ suicide / self-harm
+      │                       ▼                           │
+      │    ┌─ 4. Agentic RAG (LangGraph FSM) ─────┐       │ fast-path:
+      │    │  Fine-tuned Qwen decides:            │       │ bypass RAG,
+      │    │  need KB lookup?                     │       │ stream crisis
+      │    │    no   →  answer directly           │       │ comfort
+      │    │    yes  →  Chroma retrieval +        │       │
+      │    │            multi-step ReAct          │       │
+      │    └──────────────────┬───────────────────┘       │
+      │                       │                           │
+      ▼                       ▼                           ▼
+┌─ 5. Side-effect routing (MCP server) ────────────────────────────────────────┐
+│  Dispatch matrix keyed on (intent × risk_band):                              │
+│                                                                              │
+│    CHAT    + Normal / Needs attention  →  no-op                              │
+│    CHAT    + High risk                 →  Excel + email  ← silent crisis     │
+│    CONSULT + Normal / Needs attention  →  Excel                              │
+│    CONSULT + High risk                 →  Excel + email  ← Consult re-tier   │
+│    RISK    + any risk_band             →  Excel + email  ← intent fast-path  │
+│                                                                              │
+│  Tool calls run in a BackgroundTask after the reply stream closes.           │
+└─────┬────────────────────────────────────────────────────────────────────────┘
+      │
+      ▼
+┌─ 6. SSE streamed reply ──────────────────────────────────────────────────────┐
+│  (fine-tuned Qwen, low-hallucination)                                        │
+│                                                                              │
+│  CHAT:     friendly chitchat                                                 │
+│  CONSULT:  supportive + KB-grounded answer if retrieval happened             │
+│  RISK:     crisis comfort + campus hotline reminder                          │
+└──────────────────────────────────────────────────────────────────────────────┘
 ```
+
+The diagram uses English label names. In the model output and the
+code they are Chinese: 正常 (Normal), 焦虑 (Anxiety), 低落 (Low mood),
+高风险 (High risk), plus the risk band 需关注 (Needs attention).
 
 **Two risk signals fed into one dispatch matrix.** Layer-1's intent
 classifier reads the user's *message* and assigns CHAT / CONSULT /
-RISK. The fusion engine in ② reads the user's *multimodal state* and
-produces a `risk_band` (正常 / 需关注 / 高风险). The two signals
-combine in ⑤ to decide side effects:
+RISK. The fusion engine in step 2 reads the user's *multimodal state*
+and produces a `risk_band` (正常 / 需关注 / 高风险). The two signals
+combine in step 5 to decide side effects:
 
 - `RISK` intent → always Excel + email, regardless of risk_band. This
   is the explicit-text fast path for self-harm / suicide language.
